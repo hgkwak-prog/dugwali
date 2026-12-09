@@ -24,8 +24,8 @@ SUGGEST_DAYS = 14   # 이 기간 안에 갱신된 건만 관련 건 후보로 �
 SUGGEST_MAX = 20
 
 
-def _extract(store: Store, text: str, source: str, cases: list[tuple[int, str]] | None = None) -> dict:
-    """LLM 호출은 모두 여기를 지난다. 하루 호출 상한(LLM_DAILY_LIMIT, 0이면 무제한)을 센다."""
+def _charge(store: Store) -> None:
+    """LLM 호출 한 번을 센다. 하루 호출 상한(LLM_DAILY_LIMIT, 0이면 무제한)에 닿으면 막는다."""
     limit = cfg.llm_daily_limit
     if limit > 0:
         today = date.today().isoformat()
@@ -35,7 +35,13 @@ def _extract(store: Store, text: str, source: str, cases: list[tuple[int, str]] 
             raise LLMLimitError(f"오늘 LLM 호출 상한({limit}회)에 닿았습니다. 내일 다시 시도하거나 "
                                 ".env의 LLM_DAILY_LIMIT을 올리세요.")
         store.set_state("llm_calls", json.dumps({"day": today, "n": n + 1}))
-    return ex.extract(text, source, cases=cases)
+
+
+def _extract(store: Store, text: str, source: str, cases: list[tuple[int, str]] | None = None,
+             items: dict | None = None) -> dict:
+    """정리용 LLM 호출은 모두 여기를 지난다."""
+    _charge(store)
+    return ex.extract(text, source, cases=cases, items=items)
 
 
 def _label(source: str) -> str:
@@ -103,22 +109,80 @@ def _target(rid: int) -> str:
     return f"record:{rid}"
 
 
-def _structure(store: Store, rid: int) -> None:
-    """저장된 기록의 원문을 구조화해 채운다. 실패하면 실패 항목을 남기고 ProcessError를 던진다."""
+COMMAND_TODOS = 60   # 지울 수 있는 항목으로 LLM에 보여 줄 최대 개수
+COMMAND_CASES = 30
+_KIND = {"T": "todo", "C": "case", "R": "record"}
+
+
+def _items(store: Store, exclude_case: int | None = None, record: dict | None = None) -> dict:
+    """대화로 지울 수 있는 항목(열린 할 일·진행 중인 건, 스레드 답글이면 그 기록)."""
+    cases = [c for c in store.open_cases() if c["id"] != exclude_case and c["title"] != UNTITLED]
+    titles = {c["id"]: c["title"] for c in cases}
+    todos = [{**t, "case_title": titles.get(t["case_id"])} for t in store.open_todos()]
+    rec = {"id": record["id"], "title": record["data"]["title"]} if record and record["data"] else None
+    return {"todos": todos[:COMMAND_TODOS], "cases": cases[:COMMAND_CASES], "record": rec}
+
+
+def _delete_targets(store: Store, codes: list[str]) -> list[dict]:
+    """LLM이 고른 지울 대상을 휴지통으로 옮긴다. 옮긴 것 [{"kind", "id", "label"}]을 돌려준다."""
+    done = []
+    for code in sorted(codes, key=lambda c: "TRC".index(c[0])):  # 할 일 → 기록 → 건 순서
+        kind, num = _KIND[code[0]], int(code[1:])
+        if kind == "todo":
+            todo = store.get_todo(num)
+            if todo and not todo["deleted_at"] and todo_action(store, num, "delete"):
+                done.append({"kind": kind, "id": num, "label": f"할 일: {todo['task']}"})
+        elif kind == "record":
+            gone = delete(store, num)
+            if gone:
+                title = gone["data"]["title"] if gone["data"] else f"#{num}"
+                done.append({"kind": kind, "id": num, "label": f"기록: {title}"})
+        else:
+            case = store.get_case(num)
+            if case and not case["deleted_at"]:
+                n = delete_case(store, num)
+                done.append({"kind": kind, "id": num, "label": f"건 #{num} {case['title']} (기록 {n}건)"})
+    return done
+
+
+def restore_many(store: Store, items: list[tuple[str, int]]) -> int:
+    """대화로 지운 것을 되살린다. 되살린 개수를 돌려준다."""
+    return sum(restore(store, kind, target_id) != "/trash" for kind, target_id in reversed(items))
+
+
+def _structure(store: Store, rid: int, items: dict | None = None) -> list[str] | None:
+    """저장된 기록의 원문을 구조화해 채운다. 실패하면 실패 항목을 남기고 ProcessError를 던진다.
+
+    items를 주면 입력이 지우기 지시인지도 판단한다. 지시면 기록을 채우지 않고 지울 대상 코드를 돌려준다.
+    """
     rec = store.get_record(rid)
     try:
-        data = _extract(store, rec["raw_text"], _label(rec["source"]), _candidates(store, rec["case_id"]))
+        data = _extract(store, rec["raw_text"], _label(rec["source"]), _candidates(store, rec["case_id"]), items)
     except LLMError as e:
         log.warning("기록 %s 정리 실패: %s", rid, e)
         raise ProcessError(rec, store.record_failure("extract", _target(rid), str(e), rid), e) from e
-    store.update_record(rid, data=_keep_manual(data, rec["data"], rec["manual"]))
+    codes = data.pop("command", None)
     store.resolve_failures(stage="extract", target=_target(rid))
+    if codes is not None:
+        return codes
+    store.update_record(rid, data=_keep_manual(data, rec["data"], rec["manual"]))
+    return None
 
 
-def process(store: Store, raw_text: str, source: str = "slack", audio_path: str | None = None) -> dict:
-    """새 기록을 만들고 구조화한다. 새 건으로 시작한다."""
+def process(store: Store, raw_text: str, source: str = "slack", audio_path: str | None = None,
+            commands: bool = False) -> dict:
+    """새 기록을 만들고 구조화한다. 새 건으로 시작한다.
+
+    commands: 대화형 입구(슬랙 DM)에서 부른다. 입력이 "견적서 할 일 지워"처럼 이미 있는 항목을
+    지우라는 말이면 기록을 남기지 않고 대상을 휴지통으로 옮긴 뒤 {"deleted": [...]}를 돌려준다
+    (빈 목록이면 무엇을 지울지 찾지 못한 것).
+    """
     rid = store.add_record(source, raw_text, None, audio_path)
-    _structure(store, rid)
+    items = _items(store, exclude_case=store.get_record(rid)["case_id"]) if commands else None
+    codes = _structure(store, rid, items)
+    if codes is not None:
+        store.drop_record(rid)
+        return {"deleted": _delete_targets(store, codes)}
     rec = store.get_record(rid)
     _reconcile(store, rec["case_id"])
     _refresh(store, {rec["created_at"][:10]}, {rec["case_id"]})
@@ -164,11 +228,19 @@ def summarize(store: Store, rid: int) -> dict:
     return store.get_record(rid)
 
 
-def amend(store: Store, rid: int, extra: str) -> dict:
-    """스레드 답글로 들어온 보충 정보를 합쳐 다시 구조화한다."""
+def amend(store: Store, rid: int, extra: str, commands: bool = False) -> dict:
+    """스레드 답글로 들어온 보충 정보를 합쳐 다시 구조화한다.
+
+    commands: 답글이 "이거 지워"처럼 지우라는 말이면 보충하지 않고 대상을 휴지통으로 옮긴 뒤
+    기록에 "deleted"를 붙여 돌려준다(`process` 참고).
+    """
     rec = store.get_record(rid)
     raw = f"{rec['raw_text']}\n\n[작성자 보충] {extra}"
-    data = _extract(store, raw + _todo_hint(store, rec["case_id"]), _label(rec["source"]))
+    items = _items(store, record=rec) if commands else None
+    data = _extract(store, raw + _todo_hint(store, rec["case_id"]), _label(rec["source"]), items=items)
+    codes = data.pop("command", None)
+    if codes is not None:
+        return {**store.get_record(rid), "deleted": _delete_targets(store, codes)}
     store.update_record(rid, raw_text=raw, data=_keep_manual(data, rec["data"], rec["manual"]))
     _reconcile(store, rec["case_id"])
     _refresh(store, {rec["created_at"][:10]}, {rec["case_id"]})

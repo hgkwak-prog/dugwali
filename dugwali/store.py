@@ -318,6 +318,17 @@ class Store:
             self._settle_emptied(rec["case_id"], when)
         return rec
 
+    def drop_record(self, rid: int) -> None:
+        """기록을 휴지통을 거치지 않고 없앤다. 메모가 아니라 봇에게 한 지시로 판명된 입력에만 쓴다."""
+        rec = self.get_record(rid)
+        if not rec:
+            return
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM failures WHERE record_id=?", (rid,))
+            self._db.execute("DELETE FROM todos WHERE record_id=?", (rid,))
+            self._db.execute("DELETE FROM records WHERE id=?", (rid,))
+            self._settle_emptied(rec["case_id"], _stamp())
+
     def restore_record(self, rid: int) -> dict | None:
         """휴지통의 기록을 되살린다. 건이 함께 휴지통에 있었으면 건도 되살린다."""
         rec = self.get_record(rid)

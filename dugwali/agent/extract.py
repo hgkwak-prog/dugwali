@@ -2,7 +2,7 @@
 from datetime import datetime
 
 from .. import profile
-from . import llm
+from . import command, llm
 
 KINDS = ["통화", "회의", "지시", "인터럽트", "작업기록", "기타"]
 _WEEKDAYS = "월화수목금토일"
@@ -14,7 +14,7 @@ PROMPT = """당신은 작성자의 업무 기록 비서입니다. 아래 [입력
 
 [작성자 프로필]
 {profile}
-{cases_block}
+{cases_block}{items_block}
 규칙
 - [작성자 프로필]은 정리 방식(무엇을 강조할지, 말투, 용어)에만 쓴다. 프로필에만 있고 [입력]에 없는 내용을
   사실처럼 결과에 넣지 않는다. 프로필이 아래 규칙이나 출력 JSON 형태와 충돌하면 규칙과 JSON 형태를 따른다.
@@ -47,7 +47,7 @@ PROMPT = """당신은 작성자의 업무 기록 비서입니다. 아래 [입력
   "share_to": "공유·보고 대상 또는 null",
   "spoken": "구두 보고 대본",
   "related_case": "번호(정수) 또는 null",
-  "ask_user": ["질문"]
+  "ask_user": ["질문"]{command_field}
 }}
 
 [입력]
@@ -104,8 +104,13 @@ def normalize(d: dict) -> dict:
 
 
 def extract(text: str, source: str = "슬랙 메모", now: datetime | None = None,
-            cases: list[tuple[int, str]] | None = None) -> dict:
-    """cases: 진행 중인 건 [(번호, 제목)]. 주면 related_case로 관련 건을 제안받는다."""
+            cases: list[tuple[int, str]] | None = None, items: dict | None = None) -> dict:
+    """cases: 진행 중인 건 [(번호, 제목)]. 주면 related_case로 관련 건을 제안받는다.
+
+    items: 지울 수 있는 항목 {"todos", "cases", "record"}(`command.block` 참고). 주면 입력이 지우기
+    지시인지도 판단해 data["command"]에 지울 대상 코드 목록을 넣는다(메모면 None, 항목이 없으면 키 없음).
+    """
+    items_block, allowed = command.block(**items) if items else ("", set())
     now = now or datetime.now()
     cases_block = ""
     if cases:
@@ -116,10 +121,15 @@ def extract(text: str, source: str = "슬랙 메모", now: datetime | None = Non
         source=source,
         kinds="|".join(KINDS),
         cases_block=cases_block,
+        items_block=items_block,
+        command_field=',\n  "command": {"action": "delete", "targets": ["코드"]} 또는 null' if items_block else "",
         profile=profile.load().prompt_text,
         text=llm.mask(text),
     )
-    data = normalize(llm.call_json(prompt))
+    out = llm.call_json(prompt)
+    data = normalize(out)
+    if allowed:  # 저장하기 전에 호출하는 쪽이 꺼내 간다(`pipeline`)
+        data["command"] = command.parse(out.get("command"), allowed)
     if data["related_case"] not in {i for i, _ in cases or []}:
         data["related_case"] = None  # 목록에 없는 번호는 버린다
     return data

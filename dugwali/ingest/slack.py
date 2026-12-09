@@ -28,6 +28,8 @@ HELP = (
     "*두괄이 사용법*\n"
     "• 여기에 아무렇게나 적어 보내면 두괄식·개조식으로 정리해 스레드에 답합니다.\n"
     "• 정리된 스레드에 답글을 달면 그 내용을 반영해 다시 정리합니다.\n"
+    "• \"견적서 할 일 지워\"처럼 말로 지울 수도 있습니다. 메모로 정리하지 않고 휴지통으로 옮긴 뒤 되돌리기 버튼을 붙입니다. "
+    "초안 스레드에서 \"이거 지워\"는 그 기록을 지웁니다.\n"
     "• 같은 일에 대한 기록은 초안의 *합치기* 버튼으로 한 건으로 묶습니다. 일이 끝난 뒤의 후속 메모도 같은 방법으로 붙입니다.\n"
     "• 음성 메모 파일을 올리면 받아써서 정리합니다. 다른 도구로 전사한 파일(.txt/.vtt/.srt)도 받습니다.\n"
     "• `건` 진행 중인 건 목록(통합 정리·종결·삭제) · `할일` 미완료 목록 · `오늘` 오늘 정리\n"
@@ -147,6 +149,21 @@ def case_view_blocks(store: Store, cid: int, data: dict) -> list[dict]:
             _button("메일 양식", "fmt_mail", key),
             _button("구두 보고 대본", "fmt_verbal", key),
         ]},
+    ]
+
+
+def deleted_blocks(deleted: list[dict]) -> tuple[str, list[dict]]:
+    """대화로 지운 결과. 되돌리기 버튼을 붙인다."""
+    if not deleted:
+        text = ("무엇을 지울지 찾지 못해 아무것도 지우지 않았습니다. 할 일·건 이름을 조금 더 구체적으로 말하거나 "
+                "`할일`·`건` 목록의 버튼을 쓰세요.")
+        return text, [_section(text)]
+    lines = "\n".join(f"• {d['label']}" for d in deleted)
+    undo = ",".join(f"{d['kind']}:{d['id']}" for d in deleted)
+    return "휴지통으로 옮겼습니다", [
+        _section(f"🗑 *휴지통으로 옮겼습니다*\n{lines}"),
+        {"type": "actions", "elements": [_button("되돌리기", "undo_delete", undo)]},
+        _context("30일 안에는 대시보드 휴지통에서도 되살릴 수 있습니다."),
     ]
 
 
@@ -406,6 +423,37 @@ class Bot:
             client.chat_update(channel=rec["channel"], ts=rec["msg_ts"],
                                text=rec["data"]["conclusion"], blocks=record_blocks(self.store, rec))
 
+    def _redraw_affected(self, client, items: list[tuple[str, int]]) -> None:
+        """대화로 지우거나 되살린 것과 얽힌 초안을 다시 그린다. 지워진 기록의 초안은 그 사실만 남긴다."""
+        cases = set()
+        for kind, num in items:
+            if kind == "todo":
+                t = self.store.get_todo(num)
+                cases.add(t["case_id"] if t else None)
+            elif kind == "case":
+                cases.add(num)
+            else:
+                r = self.store.get_record(num)
+                cases.add(r["case_id"] if r else None)
+        for cid in cases - {None}:
+            for r in self.store.case_records(cid) + self.store.case_records(cid, deleted=True):
+                if not (r.get("channel") and r.get("msg_ts")):
+                    continue
+                if r["deleted_at"]:
+                    client.chat_update(channel=r["channel"], ts=r["msg_ts"], blocks=[],
+                                       text="🗑 휴지통으로 옮겼습니다. 30일 안에 대시보드 휴지통에서 되살릴 수 있습니다.")
+                else:
+                    self._redraw(client, r)
+
+    def _reply_deleted(self, client, channel: str, deleted: list[dict], *, ts: str | None = None,
+                       thread_ts: str | None = None) -> None:
+        text, blocks = deleted_blocks(deleted)
+        if ts:
+            client.chat_update(channel=channel, ts=ts, text=text, blocks=blocks)
+        else:
+            client.chat_postMessage(channel=channel, thread_ts=thread_ts, text=text, blocks=blocks)
+        self._redraw_affected(client, [(d["kind"], d["id"]) for d in deleted])
+
     def _register(self) -> None:
         app, store = self.app, self.store
 
@@ -421,12 +469,16 @@ class Bot:
             text = (event.get("text") or "").strip()
             thread_ts = event.get("thread_ts")
 
-            # 1) 기존 기록 스레드의 답글 → 보충
+            # 1) 기존 기록 스레드의 답글 → 보충(지우라는 말이면 지운다)
             if thread_ts and thread_ts != ts:
                 rec = store.find_by_thread(channel, thread_ts)
                 if rec and rec["data"] and text:
                     try:
-                        self._redraw(client, pipeline.amend(store, rec["id"], text))
+                        rec = pipeline.amend(store, rec["id"], text, commands=True)
+                        if "deleted" in rec:
+                            self._reply_deleted(client, channel, rec["deleted"], thread_ts=thread_ts)
+                            return
+                        self._redraw(client, rec)
                         client.reactions_add(channel=channel, timestamp=ts, name="white_check_mark")
                     except Exception as e:
                         log.exception("보충 반영 실패")
@@ -494,7 +546,10 @@ class Bot:
                         client.chat_update(channel=channel, ts=holder["ts"], text="처리 실패",
                                            blocks=failure_blocks(left))
                     return
-                rec = pipeline.process(store, text, "slack")
+                rec = pipeline.process(store, text, "slack", commands=True)
+                if "deleted" in rec:  # 메모가 아니라 지우라는 말이었다
+                    self._reply_deleted(client, channel, rec["deleted"], ts=holder["ts"])
+                    return
                 store.set_slack_ref(rec["id"], channel, ts, holder["ts"])
                 self._redraw(client, store.get_record(rec["id"]))
             except pipeline.ProcessError as e:  # 원문은 저장됨: 이 자리에서 다시 시도할 수 있게 한다
@@ -581,6 +636,16 @@ class Bot:
             pipeline.delete(store, int(body["actions"][0]["value"]))
             client.chat_update(channel=body["channel"]["id"], ts=body["message"]["ts"],
                                text="🗑 휴지통으로 옮겼습니다. 30일 안에 대시보드 휴지통에서 되살릴 수 있습니다.", blocks=[])
+
+        @app.action("undo_delete")
+        def on_undo_delete(ack, body, client):
+            ack()
+            items = [(k, int(n)) for k, _, n in (x.partition(":") for x in body["actions"][0]["value"].split(","))
+                     if k in ("todo", "record", "case") and n.isdigit()]
+            n = pipeline.restore_many(store, items)
+            client.chat_update(channel=body["channel"]["id"], ts=body["message"]["ts"], blocks=[],
+                               text=f"↩ 되돌렸습니다({n}건)." if n else "되돌릴 것이 없습니다(이미 되살렸거나 완전히 지워짐).")
+            self._redraw_affected(client, items)
 
         @app.action("case_view")
         def on_case_view(ack, body, client):

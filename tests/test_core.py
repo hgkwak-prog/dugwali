@@ -1457,3 +1457,58 @@ def test_login_requests_from_the_page_are_capped(remote, monkeypatch):
 def test_screen_token_survives_restart(store):
     a = Dashboard(store, port=0)
     assert Dashboard(store, port=0).token == a.token
+
+
+# ---------- 대화로 지우기 ----------
+
+def test_slack_delete_by_words_moves_to_trash_without_making_a_todo(bot, store, llm_out):
+    client = bot.app.client
+    bot.say("A사 통화 메모")                                          # 1.0 초안
+    todo = next(t for t in store.open_todos() if t["task"] == "수정 견적서 작성")
+    n_cases = len(store.open_cases())
+    llm_out["data"] = {**SAMPLE, "command": {"action": "delete", "targets": [f"T{todo['id']}", "T999"]}}
+    bot.say("견적서 할 일 필요 없어", ts="101.0")                     # 2.0 (지우는 단어가 없어도 의도로 판단)
+    prompt = llm_out["prompts"][-1]
+    assert f"T{todo['id']}: 할 일 '수정 견적서 작성'" in prompt and '"command"' in prompt
+    assert store.get_todo(todo["id"])["deleted_at"]                  # 휴지통으로
+    assert len(store.open_cases()) == n_cases and len(store.records_since(1)) == 1   # 지시는 기록으로 남지 않는다
+    assert "수정 견적서 작성" in client.messages["2.0"]["blocks"][0]["text"]["text"]
+    assert "수정 견적서 작성" not in client.messages["1.0"]["blocks"][0]["text"]["text"]   # 초안도 다시 그림
+    bot.click("undo_delete", "2.0")
+    assert not store.get_todo(todo["id"])["deleted_at"] and client.messages["2.0"]["text"].startswith("↩")
+    assert "수정 견적서 작성" in client.messages["1.0"]["blocks"][0]["text"]["text"]
+
+
+def test_slack_memo_mentioning_deletion_is_still_a_memo(bot, store, llm_out):
+    bot.say("첫 메모")
+    llm_out["data"] = {**SAMPLE, "command": None}
+    bot.say("김과장이 견적서에서 부가세 항목 삭제해 달라고 함", ts="101.0")
+    assert len(store.records_since(1)) == 2 and "fmt_slack" in bot.app.client.actions("2.0")
+
+
+def test_slack_delete_without_clear_target_changes_nothing(bot, store, llm_out):
+    bot.say("첫 메모")
+    before = [t["id"] for t in store.open_todos()]
+    llm_out["data"] = {**SAMPLE, "command": {"action": "delete", "targets": []}}
+    bot.say("그거 지워", ts="101.0")
+    assert [t["id"] for t in store.open_todos()] == before and len(store.records_since(1)) == 1
+    assert "찾지 못해" in bot.app.client.messages["2.0"]["text"]
+
+
+def test_slack_thread_reply_can_delete_the_record(bot, store, llm_out):
+    client = bot.app.client
+    bot.say("메모")                                                  # 1.0 초안, 스레드 100.0
+    rid = store.records_since(1)[0]["id"]
+    llm_out["data"] = {**SAMPLE, "command": {"action": "delete", "targets": [f"R{rid}"]}}
+    bot.app.handlers["message"]({"channel_type": "im", "user": "U1", "channel": "D1", "ts": "102.0",
+                                 "thread_ts": "100.0", "text": "이거 지워"}, client)
+    rec = store.get_record(rid)
+    assert rec["deleted_at"] and "[작성자 보충]" not in rec["raw_text"]   # 보충으로 섞이지 않는다
+    assert "휴지통" in client.messages["1.0"]["text"]
+    bot.click("undo_delete", "2.0")
+    assert not store.get_record(rid)["deleted_at"] and "fmt_slack" in client.actions("1.0")
+
+
+def test_extract_without_items_asks_nothing_about_commands(llm_out):
+    data = extract.extract("메모")
+    assert "command" not in data and "지울 수 있는 항목" not in llm_out["prompts"][-1]
